@@ -14,6 +14,66 @@
       "models": ["glm-5.3", "glm-5.2"]
     },
     {
+      "id": "kimi",
+      "name": "Kimi",
+      "baseUrl": "https://api.moonshot.cn/v1",
+      "models": ["kimi-k2.6"]
+    },
+    {
+      "id": "bailian",
+      "name": "阿里云百炼(通义千问)",
+      "baseUrl": "https://{WorkspaceId}.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "models": ["qwen3-coder-plus", "qwen3-max"]
+    },
+    {
+      "id": "stepfun",
+      "name": "阶跃星辰 StepFun",
+      "baseUrl": "https://api.stepfun.com/step_plan/v1",
+      "models": ["step-3.5-flash-2603", "step-3.5-flash"]
+    },
+    {
+      "id": "minimax",
+      "name": "MiniMax",
+      "baseUrl": "https://api.minimaxi.com/v1",
+      "models": ["MiniMax-M2.7"]
+    },
+    {
+      "id": "volcano-ark",
+      "name": "火山引擎 Ark",
+      "baseUrl": "https://ark.cn-beijing.volces.com/api/coding/v3",
+      "models": ["ark-code-latest"]
+    },
+    {
+      "id": "baidu-qianfan",
+      "name": "百度千帆 Coding Plan",
+      "baseUrl": "https://qianfan.baidubce.com/v2/coding",
+      "models": ["qianfan-code-latest"]
+    },
+    {
+      "id": "xiaomi-mimo",
+      "name": "小米 MiMo",
+      "baseUrl": "https://api.xiaomimimo.com/v1",
+      "models": ["mimo-v2.5-pro"]
+    },
+    {
+      "id": "modelscope",
+      "name": "魔搭 ModelScope",
+      "baseUrl": "https://api-inference.modelscope.cn/v1",
+      "models": ["ZhipuAI/GLM-5.1"]
+    },
+    {
+      "id": "longcat",
+      "name": "LongCat",
+      "baseUrl": "https://api.longcat.chat/openai/v1",
+      "models": ["LongCat-Flash-Chat"]
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1",
+      "models": ["gpt-5.5"]
+    },
+    {
       "id": "custom",
       "name": "自定义(任意 OpenAI 兼容)",
       "baseUrl": "",

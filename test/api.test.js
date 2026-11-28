@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
+const http = require('node:http');
 
 const { buildFixtures, createFakeUApiPro, createFakeLlm } = require('./helpers');
 const { loadConfig } = require('../lib/config');
@@ -562,6 +563,9 @@ test('09 附属文档缓存秒开 + 内容未变零调用', async () => {
   await runAnalysis(ctx.base);
   assert.equal(ctx.uapi.stats().calls, beforeAnalyze, '内容未变,重新分析零翻译调用');
   assert.equal(ctx.llm.stats().calls, llmBefore, '内容未变,概述与推断走缓存零 LLM 调用');
+  const unchanged = (await get(ctx.base, '/api/status')).body.state.lastAnalysis;
+  assert.equal(unchanged.trigger, 'manual');
+  assert.deepEqual(unchanged.changes, { added: 0, updated: 0, removed: 0 }, '内容未变,变更摘要全零(前端提示“Skill仓库无变动”)');
 });
 
 test('09 内容变更后自动重翻入口文档', async () => {
@@ -578,6 +582,10 @@ test('09 内容变更后自动重翻入口文档', async () => {
   assert.ok(ctx.uapi.stats().hasText('Brand new paragraph after content change'), '重译的是新内容');
   const recount = (await get(ctx.base, '/api/skills')).body.stats.entities;
   assert.equal(recount, 7, '同步变更拷贝后实体数不变');
+  const changes = (await get(ctx.base, '/api/status')).body.state.lastAnalysis.changes;
+  assert.ok(changes.updated >= 1, `内容变更应计入 updated,实际 ${changes.updated}`);
+  assert.equal(changes.added, 0);
+  assert.equal(changes.removed, 0);
 });
 
 test('09 部分缓存续翻:中断的翻译只补剩余块,已完成块零调用', async () => {
@@ -617,10 +625,12 @@ test('10 概述生成与归属推断(stub LLM)', async () => {
   assert.equal(delta.summarySource, 'llm');
   assert.equal(delta.summary, 'LLM 生成的中文概述');
 
-  // 高置信度推断自动纳入仓库分组
+  // 高置信度推断自动纳入仓库分组,并视为已确认
   assert.equal(delta.attribution.inferred, true);
   assert.equal(delta.attribution.repo, 'example/mono');
   assert.equal(delta.attribution.confidence, 'high');
+  assert.equal(delta.attribution.confirmed, true, '高置信度自动纳入即已确认');
+  assert.equal(delta.pendingInference, null, '推断指向即当前所在仓库,不再挂起候选');
 
   // 低置信度不自动纳入:留在未知来源,但携带候选供确认
   const lonely = skillsByDir(data, 'lonely')[0];
@@ -633,9 +643,9 @@ test('10 概述生成与归属推断(stub LLM)', async () => {
   const fork = skillsByDir(data, 'beta').find((b) => b.versionLabel === 'claudeA');
   assert.equal(fork.pendingInference, null);
 
-  // 待确认推断读数与卡片同口径:已应用未确认(delta)∪ 未应用候选(lonely);
-  // beta 分岔的负结果推断(LLM 判不出仓库,缓存 null)无可确认项,不计入
-  assert.equal(data.stats.inferred, 2, 'stats.inferred = 已应用未确认 + 未应用候选');
+  // 待确认推断读数与卡片同口径:已应用未确认 ∪ 未应用候选(lonely);
+  // delta 高置信度已自动确认、beta 分岔的负结果推断(缓存 null)无可确认项,均不计入
+  assert.equal(data.stats.inferred, 1, 'stats.inferred = 已应用未确认 + 未应用候选');
 
   // 任务面板:/api/status 携带逐阶段清单(手动更新后全部 done/skipped)
   const st = (await get(ctx.base, '/api/status')).body;
@@ -832,6 +842,38 @@ test('15 连通测试:LLM models 探测、翻译免费探针与完整测试', as
     (await get(ctx.base, '/api/settings')).body.llm.modelsCache[providerKey],
     ok.body.models,
     '失败的测试不写缓存');
+
+  // 在线拉取模型列表接口(前端选服务商/填 key 后自动触发):空参 = 用已存配置,拉到同样落盘
+  const pull = await post(ctx.base, '/api/settings/llm/models', {});
+  assert.equal(pull.status, 200);
+  assert.equal(pull.body.ok, true);
+  assert.ok(pull.body.models.includes('stub-model'), '在线拉取返回模型 id 列表');
+
+  // 地址不带 /v1 → 404 后自动补 /v1 重试(中转站常漏前缀);缓存键仍用用户填写的原始地址
+  const v1Stub = http.createServer((req, res) => {
+    if (req.url === '/models') { res.writeHead(404); return res.end('{}'); }
+    if (req.url === '/v1/models') {
+      if (req.headers.authorization !== 'Bearer v1-key') { res.writeHead(401); return res.end('{}'); }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ data: [{ id: 'retry-model' }] }));
+    }
+    res.writeHead(404); res.end('{}');
+  });
+  await new Promise((r) => v1Stub.listen(0, '127.0.0.1', r));
+  const v1Port = v1Stub.address().port;
+  try {
+    const retry = await post(ctx.base, '/api/settings/llm/models', { preset: 'custom', baseUrl: `http://127.0.0.1:${v1Port}`, apiKey: 'v1-key' });
+    assert.equal(retry.body.ok, true, '404 后补 /v1 前缀重试成功');
+    assert.deepEqual(retry.body.models, ['retry-model']);
+    const stRetry = (await get(ctx.base, '/api/settings')).body;
+    assert.deepEqual(stRetry.llm.modelsCache[`custom|http://127.0.0.1:${v1Port}`], ['retry-model'], '补前缀拉取结果按原始地址落盘');
+    // 坏 key:/models 404 → /v1/models 401 → 报鉴权失败而不是"无模型接口"
+    const deny = await post(ctx.base, '/api/settings/llm/models', { preset: 'custom', baseUrl: `http://127.0.0.1:${v1Port}`, apiKey: 'nope' });
+    assert.equal(deny.body.ok, false);
+    assert.equal(deny.body.code, 'auth_failed', '补前缀后仍 401 → auth_failed');
+  } finally {
+    await new Promise((r) => v1Stub.close(r));
+  }
 
   // 翻译免费探针:可达 + keyAccepted(env 的 stub-key 仍生效)
   const probe = await post(ctx.base, '/api/settings/test/translate', {});

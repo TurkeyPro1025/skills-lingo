@@ -567,7 +567,14 @@ async fn analyze(app: &App, trigger: &str, lang: &str) -> Value {
         last_inference
             .iter()
             .filter(|(id, cand)| {
-                cand.is_some() && !attributions.get(*id).map(|a| a.confirmed).unwrap_or(false)
+                let cur = attributions.get(*id);
+                match cand {
+                    Some(c) => {
+                        !cur.map(|a| a.confirmed).unwrap_or(false)
+                            && c.repo.as_deref() != cur.and_then(|a| a.repo.as_deref())
+                    }
+                    None => false,
+                }
             })
             .map(|(id, _)| id.as_str()),
     );
@@ -654,10 +661,19 @@ async fn analyze(app: &App, trigger: &str, lang: &str) -> Value {
     // 累计积分/调用数写入状态(增量)
     let mut next_state = app.cache.read_state();
     let errors_tail: Vec<Value> = progress.errors.iter().take(20).cloned().collect();
+    // 与上一轮索引比对技能集:新增 / 移除 / 内容变更(contentHash),全零即仓库无变动
+    let current_ids: HashSet<&str> = entities.iter().map(|e| e.id.as_str()).collect();
+    let added = entities.iter().filter(|e| !prev_entities.contains_key(&e.id)).count();
+    let updated = entities
+        .iter()
+        .filter(|e| prev_entities.get(&e.id).map(|h| h != &e.content_hash).unwrap_or(false))
+        .count();
+    let removed = prev_entities.keys().filter(|id| !current_ids.contains(id.as_str())).count();
     next_state["lastAnalysis"] = json!({
         "at": now_iso(),
         "trigger": trigger,
         "entities": entities.len(),
+        "changes": { "added": added, "updated": updated, "removed": removed },
         "errors": errors_tail,
     });
     let d_calls = app.pipeline.provider.stats.calls().saturating_sub(usage0_calls);

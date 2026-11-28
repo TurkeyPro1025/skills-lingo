@@ -473,6 +473,9 @@ async function boot() {
   $('btn-test-translate').addEventListener('click', () => testTranslateFromUI(false));
   $('btn-test-translate-full').addEventListener('click', () => testTranslateFromUI(true));
   $('btn-test-llm').addEventListener('click', testLlmFromUI);
+  // 在线拉取模型列表:填完 key / 改完地址离开输入框时自动触发(失败静默,不打扰输入)
+  $('llm-key').addEventListener('blur', () => { if ($('llm-key').value.trim()) autoFetchModels(); });
+  $('llm-baseurl').addEventListener('blur', () => autoFetchModels()); // 换中转地址 = 换服务商,同样值得拉一次
   $('btn-clear-translate').addEventListener('click', () => clearStoredKey('translate'));
   $('btn-clear-llm').addEventListener('click', () => clearStoredKey('llm'));
   // 桌面设置(托盘/自启):即时生效,不依赖「保存」按钮
@@ -524,6 +527,7 @@ async function pollStatus() {
   S.desktop = Boolean(S.status.config?.desktop);
   renderProgress();
   renderTaskPanel();
+  notifyManualUpdateDone();
   if (!S.status.hasIndex && S.data === null) setTimeout(refreshData, 1200);
   if (S.status.running && S._wasRunning === false) refreshData();
   // 运行状态切换:面板回到自动行为(新一轮自动展开/空闲自动收起)
@@ -539,18 +543,37 @@ async function pollStatus() {
 async function manualUpdate() {
   $('btn-update').disabled = true;
   try {
-    await api('/api/analyze', {
+    // 以 lastAnalysis.at 变化判定本轮手动更新完成(无变动时分析可能快于轮询间隔)
+    S.manualSince = S.status?.state?.lastAnalysis?.at || '';
+    const r = await api('/api/analyze', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lang: I18N.lang }),
     });
-    toast(t('toast.updateStarted'));
+    toast(r.started === false ? t('toast.updateQueued') : t('toast.updateStarted'));
     pollStatus(); // 立即轮询:任务面板马上跟进,不等下一个空闲轮询周期
   } catch (err) {
+    S.manualSince = undefined;
     toast(t('toast.updateFailed', { message: errText(err) }), true);
   } finally {
     $('btn-update').disabled = false;
   }
+}
+
+/** 手动更新完成后提示结果:无变动 / 变更摘要,有警告时附带条数 */
+function notifyManualUpdateDone() {
+  const last = S.status?.state?.lastAnalysis;
+  if (S.manualSince === undefined || S.status.running || !last) return;
+  if (last.trigger !== 'manual' || last.at === S.manualSince) return;
+  S.manualSince = undefined;
+  const c = last.changes || {};
+  const unchanged = !c.added && !c.updated && !c.removed;
+  let msg = unchanged
+    ? t('toast.noChanges')
+    : t('toast.updateDone', { added: c.added || 0, updated: c.updated || 0, removed: c.removed || 0 });
+  const warnings = (last.errors || []).length;
+  if (warnings) msg += t('toast.updateWarnings', { n: warnings });
+  toast(msg, warnings > 0);
 }
 
 function renderStats() {
@@ -966,7 +989,8 @@ function cardEl(card) {
       const conf = a.confidence ? ` · ${confidenceLabel(a.confidence)}` : '';
       badges.push(`<span class="badge badge-infer">${esc(t('badge.inferred', { confidence: conf, repo: a.repo }))}</span>`);
     } else if (a.inferred && a.confirmed) {
-      badges.push(`<span class="badge badge-confirm" title="${esc(t('badge.confirmedTitle'))}">${esc(t('badge.confirmed'))}</span>`);
+      const title = a.confidence === 'high' ? t('badge.autoConfirmedTitle') : t('badge.confirmedTitle');
+      badges.push(`<span class="badge badge-confirm" title="${esc(title)}">${esc(t('badge.confirmed'))}</span>`);
     }
     if (a.method === 'overrides') badges.push(`<span class="badge badge-confirm" title="${esc(t('badge.manualTitle'))}">${esc(t('badge.manual'))}</span>`);
   }
@@ -1635,7 +1659,7 @@ async function loadSettingsState() {
   // 服务端已把各服务商「测试连通」拉到的模型列表落盘(providers.json):
   // 重开页面/重启服务后候选仍以实测列表为准,预设自带列表只作兜底
   for (const [key, ids] of Object.entries(st.llm.modelsCache || {})) {
-    const list = normModelIds(ids);
+    const list = textModelsOnly(normModelIds(ids));
     if (list.length) S.fetchedModels.set(key, list);
   }
 
@@ -1666,6 +1690,24 @@ function normModelIds(list) {
   return (Array.isArray(list) ? list : [])
     .map((m) => (typeof m === 'string' ? m.trim() : (m && typeof m.id === 'string' ? m.id.trim() : '')))
     .filter(Boolean);
+}
+
+// /models 是 OpenAI 兼容通用接口,不标注模型类型(各家无统一的"只列文本模型"参数):
+// 按 id 关键词剔除向量/重排/图像/视频/语音等非对话模型;全被剔除时保留原列表,避免误杀成空
+const NON_TEXT_MODEL_KEYWORDS = [
+  'embed', 'rerank', 'image', 'dall-e', 'dalle', 'wanx', 'wan2', 'flux', 'stable-diffusion', 'sdxl',
+  'kolors', 'cogview', 'cogvideo', 'seedream', 'seedance', 'video', 'sora', 'tts', 'asr', 'whisper',
+  'audio', 'speech', 'transcri', 'paraformer', 'sambert', 'cosyvoice', 'moderation', 'realtime',
+];
+
+function textModelsOnly(ids) {
+  const text = ids.filter((id) => !NON_TEXT_MODEL_KEYWORDS.some((k) => id.toLowerCase().includes(k)));
+  return text.length ? text : ids;
+}
+
+/** API 地址里还留着 {WorkspaceId} 这类占位符(如百炼):需用户替换后才能请求 */
+function baseUrlPlaceholder(base) {
+  return (base.match(/\{[^}]*\}/) || [])[0] || '';
 }
 
 /** 当前候选(id 字符串,已去重):该服务商「测试连通」拉取过 → 整体替换为拉取结果;否则 = 已保存模型 + 预设自带 */
@@ -1707,6 +1749,7 @@ function applyPresetSelection(fromUser) {
   }
   // 切服务商 = 候选切到该服务商自己的(拉取过 → 拉取结果整体替换;否则 预设 + 已存);API key 不受影响
   refreshModelOptions();
+  if (fromUser) autoFetchModels(); // 用户主动切换 → 顺手在线拉该服务商的实时模型列表
 }
 
 /** 渲染候选列表;query 为过滤词(与输入框回显的已选模型解耦) */
@@ -1806,7 +1849,50 @@ function currentLlmFields() {
   };
 }
 
+/* ---- 在线拉取模型列表:选服务商/填 key 后自动触发,失败静默回退预设列表 ---- */
+
+// 会话内去重:同「服务商+key 来源」只自动拉一次(手动「测试连通」永远可强制刷新)
+const modelsAutoFetch = { key: '', keyFp: '' };
+
+/** 自动拉取条件:地址非空且 key 可得(刚输入的,或已有存储 key);没 key 时在线拉取大概率 401,不骚扰 */
+function autoFetchModels() {
+  const base = $('llm-baseurl').value.trim();
+  const typedKey = $('llm-key').value.trim();
+  const keyFp = typedKey || (S.settings?.llm?.source === 'store' ? 'stored' : '');
+  const token = baseUrlPlaceholder(base);
+  if (token) {
+    setStatusLine('test-llm-status', esc(t('settings.baseUrlHasPlaceholder', { token })), 'err');
+    return;
+  }
+  if (!base || !keyFp) return;
+  const pk = providerKey();
+  if (modelsAutoFetch.key === pk && modelsAutoFetch.keyFp === keyFp) return;
+  modelsAutoFetch.key = pk;
+  modelsAutoFetch.keyFp = keyFp;
+  api('/api/settings/llm/models', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ preset: presetDropdown.getValue(), baseUrl: base, apiKey: typedKey || undefined }),
+  }).then((r) => {
+    if (modelsAutoFetch.key !== pk) return; // 等待期间用户已切走:丢弃过期结果
+    const ids = textModelsOnly(normModelIds(r?.models));
+    if (r?.ok && ids.length) {
+      // 与「测试连通」同一落点:整体替换该服务商候选,后端已同步落盘,重开页面仍生效
+      S.fetchedModels.set(pk, ids);
+      refreshModelOptions();
+      if (!$('test-llm-status').textContent) {
+        setStatusLine('test-llm-status', esc(t('settings.autoModelsFetched', { n: ids.length })), 'ok');
+      }
+    }
+  }).catch(() => { /* 拉不到就继续用预设列表 */ });
+}
+
 async function testLlmFromUI() {
+  const token = baseUrlPlaceholder($('llm-baseurl').value.trim());
+  if (token) {
+    setStatusLine('test-llm-status', esc(t('settings.baseUrlHasPlaceholder', { token })), 'err');
+    return;
+  }
   setStatusLine('test-llm-status', `<span class="spin"></span>${esc(t('settings.testing'))}`);
   $('btn-test-llm').disabled = true;
   try {
@@ -1816,16 +1902,14 @@ async function testLlmFromUI() {
       body: JSON.stringify(currentLlmFields()),
     });
     if (r.ok) {
-      const modelsNote = r.models?.length ? t('settings.llmModels', { n: r.models.length }) : '';
+      const ids = textModelsOnly(normModelIds(r.models)); // 统一为 id 字符串并只留文本模型,兼容新旧后端的返回结构
+      const modelsNote = ids.length ? t('settings.llmModels', { n: ids.length }) : '';
       setStatusLine('test-llm-status', esc(t('settings.llmOk', { ms: r.latencyMs, modelsNote })), 'ok');
-      if (r.models?.length) {
-        const ids = normModelIds(r.models); // 统一为 id 字符串,兼容新旧后端的返回结构
-        if (ids.length) {
-          // 拉取结果挂在当前服务商名下,整体替换该服务商的候选,不混入别家;
-          // 后端同时已把它落盘缓存,下次打开直接从 /api/settings 恢复
-          S.fetchedModels.set(providerKey(), ids);
-          refreshModelOptions(); // 重算候选 + 回显;展开中的列表同步重绘,点开输入框也始终是最新
-        }
+      if (ids.length) {
+        // 拉取结果挂在当前服务商名下,整体替换该服务商的候选,不混入别家;
+        // 后端同时已把它落盘缓存,下次打开直接从 /api/settings 恢复
+        S.fetchedModels.set(providerKey(), ids);
+        refreshModelOptions(); // 重算候选 + 回显;展开中的列表同步重绘,点开输入框也始终是最新
       }
     } else {
       setStatusLine('test-llm-status', esc(t('settings.testFailed', { error: connectivityText(r) })), 'err');
@@ -1975,6 +2059,7 @@ function renderInfo() {
         await api('/api/clear-warnings', { method: 'POST', body: '{}' });
         S.status = await api('/api/status'); // 轮询缓存是旧的,先取最新再重渲染
         renderInfo();
+        toast(t('toast.warningsCleared'));
       } catch (err) {
         toast(t('toast.clearFailed', { message: errText(err) }), true);
       }

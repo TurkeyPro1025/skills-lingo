@@ -587,6 +587,8 @@ async fn translate_chunk_owned(
         left.calls += right.calls;
         left.credits += right.credits;
         left.warnings.extend(right.warnings);
+        // 本包失败告警在 out 里,随 bisect 返回 left 时必须并入,否则包级失败告警全丢
+        left.warnings.extend(out.warnings);
         return left;
     }
 

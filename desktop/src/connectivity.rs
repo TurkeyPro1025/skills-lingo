@@ -9,6 +9,104 @@ use std::time::Instant;
 const LLM_TIMEOUT_MS: u64 = 12_000;
 const TRANSLATE_TIMEOUT_MS: u64 = 15_000;
 
+/// 一次 GET /models 的探测结果(status=None 表示网络层失败)
+struct ModelsProbe {
+    status: Option<u16>,
+    models: Option<Vec<String>>,
+    err: Option<String>,
+    latency_ms: u64,
+}
+
+async fn probe_models(client: &reqwest::Client, url: &str, api_key: &str) -> ModelsProbe {
+    let t0 = Instant::now();
+    let send = client
+        .get(url)
+        .header("Authorization", format!("Bearer {api_key}"))
+        .timeout(std::time::Duration::from_millis(LLM_TIMEOUT_MS))
+        .send()
+        .await;
+    match send {
+        Ok(res) => {
+            let status = res.status().as_u16();
+            if !(200..300).contains(&status) {
+                return ModelsProbe { status: Some(status), models: None, err: None, latency_ms: t0.elapsed().as_millis() as u64 };
+            }
+            let body: Value = res.json().await.unwrap_or(Value::Null);
+            let models: Vec<String> = body
+                .get("data")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|m| {
+                            let id = m.get("id")?.as_str()?.trim().to_string();
+                            if id.is_empty() { None } else { Some(id) }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ModelsProbe { status: Some(status), models: Some(models), err: None, latency_ms: t0.elapsed().as_millis() as u64 }
+        }
+        Err(err) => ModelsProbe { status: None, models: None, err: Some(err.to_string()), latency_ms: t0.elapsed().as_millis() as u64 },
+    }
+}
+
+fn unreachable_json(err: &str) -> Value {
+    json!({ "ok": false, "code": "unreachable", "params": { "message": err }, "error": format!("无法连接:{err}") })
+}
+
+fn auth_failed_json(status: u16, latency_ms: u64) -> Value {
+    json!({
+        "ok": false,
+        "code": "auth_failed",
+        "params": { "status": status },
+        "latencyMs": latency_ms,
+        "error": format!("鉴权失败(HTTP {status}):key 无效或无权限"),
+    })
+}
+
+/// 在线拉取模型列表(GET /models),不发对话请求。
+/// 404/405 且地址不带 /v1 时自动补 /v1 重试一次(与 Node fetchLlmModels 对齐):
+/// 很多上游(中转站/自建代理)的模型接口在 /v1/ 前缀下,用户容易漏写这个前缀。
+pub async fn fetch_llm_models(base_url: &str, api_key: &str) -> Value {
+    let base = base_url.trim_end_matches('/');
+    if base.is_empty() {
+        return json!({ "ok": false, "code": "missing_base_url", "error": "缺少 API 地址" });
+    }
+    let client = reqwest::Client::new();
+
+    let first = probe_models(&client, &format!("{base}/models"), api_key).await;
+    if let Some(models) = first.models {
+        return json!({ "ok": true, "latencyMs": first.latency_ms, "models": models });
+    }
+    if let Some(err) = &first.err {
+        return unreachable_json(err);
+    }
+    let status = first.status.unwrap_or_default();
+    if status == 401 || status == 403 {
+        return auth_failed_json(status, first.latency_ms);
+    }
+    if (status == 404 || status == 405) && !base.ends_with("/v1") {
+        let retry = probe_models(&client, &format!("{base}/v1/models"), api_key).await;
+        if let Some(models) = retry.models {
+            return json!({ "ok": true, "latencyMs": retry.latency_ms, "models": models });
+        }
+        if let Some(err) = &retry.err {
+            return unreachable_json(err);
+        }
+        let retry_status = retry.status.unwrap_or_default();
+        if retry_status == 401 || retry_status == 403 {
+            return auth_failed_json(retry_status, retry.latency_ms);
+        }
+    }
+    json!({
+        "ok": false,
+        "code": "no_models",
+        "params": { "status": status },
+        "latencyMs": first.latency_ms,
+        "error": format!("服务未提供模型列表接口(HTTP {status})"),
+    })
+}
+
 pub async fn test_llm(base_url: &str, api_key: &str, model: &str) -> Value {
     let base = base_url.trim_end_matches('/');
     if base.is_empty() {
@@ -17,52 +115,20 @@ pub async fn test_llm(base_url: &str, api_key: &str, model: &str) -> Value {
     let t0 = Instant::now();
     let client = reqwest::Client::new();
 
-    // 1) models 列表
-    match client
-        .get(format!("{base}/models"))
-        .header("Authorization", format!("Bearer {api_key}"))
-        .timeout(std::time::Duration::from_millis(LLM_TIMEOUT_MS))
-        .send()
-        .await
-    {
-        Ok(res) => {
-            let status = res.status().as_u16();
-            if (200..300).contains(&status) {
-                let body: Value = res.json().await.unwrap_or(Value::Null);
-                let models: Vec<String> = body
-                    .get("data")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|m| {
-                                let id = m.get("id")?.as_str()?.trim().to_string();
-                                if id.is_empty() { None } else { Some(id) }
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                return json!({ "ok": true, "latencyMs": t0.elapsed().as_millis() as u64, "models": models });
-            }
-            if status == 401 || status == 403 {
-                return json!({
-                    "ok": false,
-                    "code": "auth_failed",
-                    "params": { "status": status },
-                    "latencyMs": t0.elapsed().as_millis() as u64,
-                    "error": format!("鉴权失败(HTTP {status}):key 无效或无权限"),
-                });
-            }
-            // 404/405 → 走 chat 探测
-        }
-        Err(err) => {
-            return json!({
-                "ok": false,
-                "code": "unreachable",
-                "params": { "message": err.to_string() },
-                "error": format!("无法连接:{err}"),
-            });
-        }
+    // 1) models 列表(多数 OpenAI 兼容服务免费提供;/v1 补前缀重试在 fetch_llm_models 内)
+    let models_result = fetch_llm_models(base_url, api_key).await;
+    if models_result.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        return json!({
+            "ok": true,
+            "latencyMs": t0.elapsed().as_millis() as u64,
+            "models": models_result.get("models").cloned().unwrap_or(json!([])),
+        });
     }
+    let code = models_result.get("code").and_then(|v| v.as_str()).unwrap_or("");
+    if code != "no_models" {
+        return models_result;
+    }
+    // no_models → 该服务不提供 /models,走 chat 探测
 
     // 2) 1-token chat 兜底
     match client

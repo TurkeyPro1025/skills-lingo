@@ -278,11 +278,11 @@ pub fn resolve(
         }
     }
 
-    // llm(40):只有高置信度推断才自动纳入
+    // llm(40):只有高置信度推断才自动纳入,纳入即视为已确认(不再计入待确认)
     if result.is_none() {
         if let Some(Some(inf)) = ctx.last_inference.get(&entity.id) {
             if inf.confidence.as_deref() == Some("high") {
-                result = Some(inf.clone());
+                result = Some(Attribution { confirmed: true, ..inf.clone() });
             }
         }
     }

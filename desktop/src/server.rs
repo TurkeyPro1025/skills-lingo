@@ -47,6 +47,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/settings/language", post(settings_language))
         .route("/api/settings/providers", post(settings_providers))
         .route("/api/settings/test/llm", post(settings_test_llm))
+        .route("/api/settings/llm/models", post(settings_llm_models))
         .route("/api/settings/test/translate", post(settings_test_translate))
         .route("/api/desktop-settings", get(desktop_settings_get).post(desktop_settings_set))
         .route("/api/open-external", post(open_external))
@@ -301,8 +302,10 @@ fn card_of(app: &App, e: &Value, pending: &Map<String, Value>, lang: &str) -> Va
     let confirmed = attribution
         .and_then(|a| a.get("confirmed").and_then(|x| x.as_bool()))
         .unwrap_or(false);
+    // 候选指向的就是当前所在仓库时无需再确认
+    let current_repo = attribution.and_then(|a| a.get("repo")).and_then(|x| x.as_str());
     let pending_json = match pending.get(e.get("id").and_then(|x| x.as_str()).unwrap_or_default()) {
-        Some(p) if !p.is_null() && !confirmed => json!({
+        Some(p) if !p.is_null() && !confirmed && p.get("repo").and_then(|x| x.as_str()) != current_repo => json!({
             "repo": p.get("repo").cloned().unwrap_or(Value::Null),
             "confidence": p.get("confidence").cloned().unwrap_or(Value::Null),
         }),
@@ -1089,6 +1092,58 @@ async fn settings_test_llm(axum::extract::State(app): axum::extract::State<Arc<A
     }
     let result = crate::connectivity::test_llm(&base_url, &api_key, &model).await;
     // 测试通过且拿到模型列表 → 按服务商落盘缓存(与 Node api.js llmProviderKey 同构):重启后候选仍以实测为准
+    if result.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+        let models: Vec<String> = result
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|m| m.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        if !models.is_empty() {
+            let preset_id = preset
+                .as_ref()
+                .and_then(|p| p.get("id").and_then(|v| v.as_str()))
+                .unwrap_or("custom");
+            app.providers
+                .update_models_cache(&format!("{preset_id}|{base_url}"), models)
+                .await;
+        }
+    }
+    Json(result).into_response()
+}
+
+/// 在线拉取模型列表(前端选服务商/填 key 后自动触发):只读 /models 不发对话,拉到即落盘
+async fn settings_llm_models(axum::extract::State(app): axum::extract::State<Arc<App>>, body: Bytes) -> Response {
+    let payload = parse_body(&body);
+    let preset = app
+        .presets
+        .get("presets")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.iter().find(|p| p.get("id") == payload.get("preset")))
+        .cloned();
+    let saved = app.providers.get().await.get("llm").cloned().unwrap_or(Value::Null);
+    let body_base = payload
+        .get("baseUrl")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base_url = body_base
+        .or_else(|| preset.as_ref().and_then(|p| p.get("baseUrl").and_then(|v| v.as_str()).map(|s| s.to_string())))
+        .or_else(|| saved.get("baseUrl").and_then(|v| v.as_str()).map(|s| s.to_string()))
+        .unwrap_or_default();
+    let api_key = match payload
+        .get("apiKey")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        Some(k) => k,
+        None => app.creds.get("llm").await.unwrap_or_default(),
+    };
+    if base_url.is_empty() {
+        return err_json("bad_request", "缺少 API 地址(选择预设或填写自定义地址)", None, StatusCode::BAD_REQUEST);
+    }
+    let result = crate::connectivity::fetch_llm_models(&base_url, &api_key).await;
+    // 拉到模型列表 → 按服务商落盘缓存(与 test/llm 同规则):重开页面候选仍以实测为准
     if result.get("ok").and_then(|v| v.as_bool()) == Some(true) {
         let models: Vec<String> = result
             .get("models")
